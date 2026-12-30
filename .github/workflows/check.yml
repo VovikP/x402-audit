@@ -1,0 +1,20 @@
+name: check
+on: { push: { branches: [ci-check] } }
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: { ref: [main, returned-payments] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}", persist-credentials: false }
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
