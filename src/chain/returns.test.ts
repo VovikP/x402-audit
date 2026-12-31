@@ -127,6 +127,7 @@ describe("checkReturns", () => {
   });
 
   it("does not link a return that a paid call without a known settlement could own", async () => {
+    // An `indeterminate` row here is past its resolve window (resolve_until is not set).
     for (const outcome of ["indeterminate", "not_paid"]) {
       const db = seed([{ id: 1, block: 100, outcome }, { id: 2, block: 200 }]);
       db.prepare("DELETE FROM settlements WHERE call_id = 1").run();
@@ -143,6 +144,28 @@ describe("checkReturns", () => {
     const { client } = fakeClient([{ n: 91, block: 107, value: 30_000 }], LATE);
     await checkReturns(db, { client, network: MAINNET, log: quiet });
     expect(stored(db)).toMatchObject([{ call_id: 1, status: "returned" }]);
+  });
+
+  it("waits for a call that is still being resolved, then uses what was found", async () => {
+    const db = seed([{ id: 1, block: 100 }, { id: 2, block: 200 }]);
+    const s = db.prepare("SELECT * FROM settlements WHERE call_id = 1").get() as { block_number: number; block_ts: number };
+    db.prepare("DELETE FROM settlements WHERE call_id = 1").run();
+    db.prepare("UPDATE calls SET outcome = 'indeterminate', resolve_until = ? WHERE id = 1").run(T0 + 24 * HOUR);
+    const opts = { client: fakeClient([{ n: 91, block: 105, value: 30_000 }, { n: 92, block: 210, value: 30_000 }], LATE).client, network: MAINNET, log: quiet, now: () => T0 + 5 * HOUR };
+    expect(await checkReturns(db, opts)).toMatchObject({ checked: 0, windowOpen: 1 });
+    db.prepare("INSERT INTO settlements (call_id, tx_hash, log_index, block_number, block_ts, from_addr, to_addr, value_atomic, source, found_at) VALUES (1, ?, 10, ?, ?, ?, ?, '30000', 'chain', ?)").run(tx(1), s.block_number, s.block_ts, WALLET, PAYTO, T0);
+    db.prepare("UPDATE calls SET outcome = 'non_delivery' WHERE id = 1").run();
+    await checkReturns(db, opts);
+    expect(stored(db)).toMatchObject([{ call_id: 1, status: "returned", tx_hash: tx(91) }, { call_id: 2, status: "returned", tx_hash: tx(92) }]);
+  });
+
+  it("skips payments older than maxAgeMs without asking the RPC", async () => {
+    const db = seed([{ id: 1, block: 100 }]);
+    const { client, calls } = fakeClient([], LATE);
+    const opts = { client, network: MAINNET, log: quiet, now: () => T0 + 48 * HOUR };
+    expect(await checkReturns(db, { ...opts, maxAgeMs: 24 * HOUR })).toMatchObject({ checked: 0, errors: 0 });
+    expect(calls.getLogs).toBe(0);
+    expect(await checkReturns(db, { ...opts, maxAgeMs: 72 * HOUR })).toMatchObject({ checked: 1 });
   });
 
   it("waits until the window has closed, then checks each payment once", async () => {

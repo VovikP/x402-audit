@@ -110,6 +110,8 @@ export interface CheckReturnsOptions {
   network: string;
   asset?: string;
   windowMs?: number;
+  /** Only check payments at most this old, so a regular run does not keep asking for logs the RPC has dropped. */
+  maxAgeMs?: number;
   /** Max blocks per eth_getLogs request. */
   maxBlockRange?: bigint;
   now?: () => number;
@@ -120,7 +122,7 @@ export interface CheckReturnsResult {
   returned: number;
   none_observed: number;
   unresolved: number;
-  /** Groups whose window has not closed yet; run again later. */
+  /** Groups whose window has not closed yet, or that wait for a call still being resolved; run again later. */
   windowOpen: number;
   /** Groups the RPC could not answer for; nothing is recorded for them. */
   errors: number;
@@ -167,17 +169,18 @@ export async function checkReturns(db: Db, o: CheckReturnsOptions): Promise<Chec
 
   // Signed calls whose settlement is not on record (still `indeterminate`, or found late). They cannot be placed in
   // block order, so they only block a link. Block times are whole seconds, hence the floor.
-  const unplacedByKey = new Map<string, UnplacedPayment[]>();
+  const unplacedByKey = new Map<string, (UnplacedPayment & { pending: boolean })[]>();
   for (const r of db
     .prepare(
-      `SELECT LOWER(c.wallet) || ' ' || LOWER(c.quote_pay_to) || ' ' || c.amount_paid_atomic AS k, c.ts, c.valid_before
+      `SELECT LOWER(c.wallet) || ' ' || LOWER(c.quote_pay_to) || ' ' || c.amount_paid_atomic AS k, c.ts, c.valid_before,
+              COALESCE(c.outcome = 'indeterminate' AND c.resolve_until > ?, 0) AS pending
          FROM calls c
         WHERE c.paid = 1 AND c.wallet IS NOT NULL AND c.quote_pay_to IS NOT NULL AND c.amount_paid_atomic IS NOT NULL
           AND (c.quote_network IS NULL OR c.quote_network IN (?, ?))
           AND NOT EXISTS (SELECT 1 FROM settlements s WHERE s.call_id = c.id AND s.source = 'chain' AND s.block_number IS NOT NULL AND s.log_index IS NOT NULL AND s.block_ts IS NOT NULL)`,
     )
-    .all(o.network, o.network === MAINNET ? "base" : "base-sepolia") as { k: string; ts: number; valid_before: number | null }[]) {
-    const u = { from: Math.floor(r.ts / 1000) * 1000, to: Math.max(r.ts, (r.valid_before ?? 0) * 1000) + windowMs };
+    .all(now(), o.network, o.network === MAINNET ? "base" : "base-sepolia") as { k: string; ts: number; valid_before: number | null; pending: number }[]) {
+    const u = { from: Math.floor(r.ts / 1000) * 1000, to: Math.max(r.ts, (r.valid_before ?? 0) * 1000) + windowMs, pending: r.pending === 1 };
     unplacedByKey.set(r.k, [...(unplacedByKey.get(r.k) ?? []), u]);
   }
 
@@ -185,11 +188,20 @@ export async function checkReturns(db: Db, o: CheckReturnsOptions): Promise<Chec
     `INSERT INTO settlement_returns (settlement_id, status, candidates, tx_hash, log_index, block_number, block_ts, value_atomic, window_ms, checked_at)
      VALUES (?,?,?,?,?,?,?,?,?,?)`,
   );
+  const oldest = o.maxAgeMs === undefined ? 0 : now() - o.maxAgeMs;
   for (const [key, all] of byKey) {
+    const unplaced = unplacedByKey.get(key) ?? [];
     for (const group of groupByWindow(all.map((r) => ({ ...r, blockNumber: r.block_number, logIndex: r.log_index, ts: r.block_ts })), windowMs)) {
-      if (!group.some((r) => r.todo)) continue;
+      const todo = new Set(group.filter((r) => r.todo && r.ts >= oldest).map((r) => r.id));
+      if (todo.size === 0) continue;
       const first = group[0]!;
       const until = group.at(-1)!.ts + windowMs;
+      // `buy resolve` is still looking for this call's settlement, which can settle whose return it is. A result is
+      // stored once, so wait for it.
+      if (unplaced.some((u) => u.pending && u.from <= until && u.to >= first.ts)) {
+        out.windowOpen++;
+        continue;
+      }
       let transfers: ReturnTransfer[] | null;
       try {
         transfers = await findTransfers(o.client, token, first, until, step);
@@ -202,10 +214,9 @@ export async function checkReturns(db: Db, o: CheckReturnsOptions): Promise<Chec
         out.windowOpen++;
         continue;
       }
-      const todo = new Set(group.filter((r) => r.todo).map((r) => r.id));
       const at = now();
       db.transaction(() => {
-        for (const m of matchReturns(group, transfers, windowMs, unplacedByKey.get(key))) {
+        for (const m of matchReturns(group, transfers, windowMs, unplaced)) {
           if (!todo.has(m.id)) continue;
           const t = m.transfer;
           save.run(m.id, m.status, m.candidates, t?.txHash ?? null, t?.logIndex ?? null, t?.blockNumber ?? null, t?.ts ?? null, t ? first.value_atomic : null, windowMs, at);

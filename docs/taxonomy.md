@@ -242,8 +242,9 @@ not on record competes too: a return it could own is never linked.
 | `none_observed` | No exact return in the window. Not proof of a loss: it may come later, from another address, in another amount or off chain. |
 | `unresolved` | A return exists but could as well belong to another payment of the same price. No link is recorded. |
 
-No row means the payment was not checked (the window is still open, or the
-RPC no longer serves those logs).
+No row means the payment was not checked (the window is still open, another
+call that could own the return is still `indeterminate`, or the RPC no longer
+serves those logs).
 
 ## Secondary flags
 
