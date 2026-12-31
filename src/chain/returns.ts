@@ -38,6 +38,12 @@ export interface Payment extends ChainPoint {
 export interface ReturnTransfer extends ChainPoint {
   txHash: string;
 }
+/** A signed call with no settlement on record: it may have settled at any time in between, so a return may be its own. */
+export interface UnplacedPayment {
+  /** ms, both inclusive: the times at which a return could still belong to this call. */
+  from: number;
+  to: number;
+}
 export interface ReturnMatch {
   id: number;
   status: ReturnStatus;
@@ -53,16 +59,17 @@ const canReturn = (p: Payment, t: ReturnTransfer, windowMs: number) => byPositio
 /**
  * Pure. All payments and transfers must share payer, pay-to and value; include payments whose call delivered, since a
  * return may be theirs. A return with a single possible payment is linked to it; that payment then stops competing
- * for the others, which can settle the next one. Whatever is still ambiguous after that stays unresolved. Assumes a
- * payment is returned at most once.
+ * for the others, which can settle the next one. Whatever is still ambiguous after that stays unresolved. A return that
+ * an unplaced payment could own is never linked. Assumes a payment is returned at most once.
  */
-export function matchReturns(payments: readonly Payment[], transfers: readonly ReturnTransfer[], windowMs = DEFAULT_RETURN_WINDOW_MS): ReturnMatch[] {
+export function matchReturns(payments: readonly Payment[], transfers: readonly ReturnTransfer[], windowMs = DEFAULT_RETURN_WINDOW_MS, unplaced: readonly UnplacedPayment[] = []): ReturnMatch[] {
   const sorted = [...payments].sort(byPosition);
   const open = new Set([...transfers].sort(byPosition));
   const linked = new Map<number, ReturnTransfer>();
   for (let progress = true; progress; ) {
     progress = false;
     for (const t of open) {
+      if (unplaced.some((u) => u.from <= t.ts && t.ts <= u.to)) continue;
       const claims = sorted.filter((p) => !linked.has(p.id) && canReturn(p, t, windowMs));
       if (claims.length !== 1) continue;
       linked.set(claims[0]!.id, t);
@@ -158,11 +165,27 @@ export async function checkReturns(db: Db, o: CheckReturnsOptions): Promise<Chec
     else byKey.set(k, [r]);
   }
 
+  // Signed calls whose settlement is not on record (still `indeterminate`, or found late). They cannot be placed in
+  // block order, so they only block a link. Block times are whole seconds, hence the floor.
+  const unplacedByKey = new Map<string, UnplacedPayment[]>();
+  for (const r of db
+    .prepare(
+      `SELECT LOWER(c.wallet) || ' ' || LOWER(c.quote_pay_to) || ' ' || c.amount_paid_atomic AS k, c.ts, c.valid_before
+         FROM calls c
+        WHERE c.paid = 1 AND c.wallet IS NOT NULL AND c.quote_pay_to IS NOT NULL AND c.amount_paid_atomic IS NOT NULL
+          AND (c.quote_network IS NULL OR c.quote_network IN (?, ?))
+          AND NOT EXISTS (SELECT 1 FROM settlements s WHERE s.call_id = c.id AND s.source = 'chain' AND s.block_number IS NOT NULL AND s.log_index IS NOT NULL AND s.block_ts IS NOT NULL)`,
+    )
+    .all(o.network, o.network === MAINNET ? "base" : "base-sepolia") as { k: string; ts: number; valid_before: number | null }[]) {
+    const u = { from: Math.floor(r.ts / 1000) * 1000, to: Math.max(r.ts, (r.valid_before ?? 0) * 1000) + windowMs };
+    unplacedByKey.set(r.k, [...(unplacedByKey.get(r.k) ?? []), u]);
+  }
+
   const save = db.prepare(
     `INSERT INTO settlement_returns (settlement_id, status, candidates, tx_hash, log_index, block_number, block_ts, value_atomic, window_ms, checked_at)
      VALUES (?,?,?,?,?,?,?,?,?,?)`,
   );
-  for (const all of byKey.values()) {
+  for (const [key, all] of byKey) {
     for (const group of groupByWindow(all.map((r) => ({ ...r, blockNumber: r.block_number, logIndex: r.log_index, ts: r.block_ts })), windowMs)) {
       if (!group.some((r) => r.todo)) continue;
       const first = group[0]!;
@@ -182,7 +205,7 @@ export async function checkReturns(db: Db, o: CheckReturnsOptions): Promise<Chec
       const todo = new Set(group.filter((r) => r.todo).map((r) => r.id));
       const at = now();
       db.transaction(() => {
-        for (const m of matchReturns(group, transfers, windowMs)) {
+        for (const m of matchReturns(group, transfers, windowMs, unplacedByKey.get(key))) {
           if (!todo.has(m.id)) continue;
           const t = m.transfer;
           save.run(m.id, m.status, m.candidates, t?.txHash ?? null, t?.logIndex ?? null, t?.blockNumber ?? null, t?.ts ?? null, t ? first.value_atomic : null, windowMs, at);

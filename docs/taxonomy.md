@@ -233,7 +233,8 @@ A returned payment stays `non_delivery` and stays in every rate.
 A return names no payment: it is a plain USDC `Transfer` from the pay-to to
 the payer. `chain returns` therefore matches on payer, pay-to, exact value and
 time (after the payment, within the window, 60 minutes by default), against
-every settlement of ours, delivered or not.
+every settlement of ours, delivered or not. A signed call whose settlement is
+not on record competes too: a return it could own is never linked.
 
 | Status | Meaning |
 |---|---|

@@ -83,6 +83,7 @@ function seed(calls: { id: number; block: number; value?: number; outcome?: stri
       `INSERT INTO calls (id, intent_id, source, resource_id, seller_id, ts, wallet, quote_amount_atomic, quote_network, paid, amount_paid_atomic, request_json, response_status, settlement_count, settlement_tx_hash, outcome)
        VALUES (?, ?, 'buy', 1, 1, ?, ?, ?, ?, 1, ?, '{}', 400, 1, ?, ?)`,
     ).run(c.id, `i${c.id}`, tsOf(c.block), WALLET, v, MAINNET, v, tx(c.id), c.outcome ?? "non_delivery");
+    db.prepare("UPDATE calls SET quote_pay_to = ? WHERE id = ?").run(PAYTO, c.id);
     db.prepare("INSERT INTO settlements (call_id, intent_id, tx_hash, log_index, block_number, block_ts, from_addr, to_addr, value_atomic, source, found_at) VALUES (?, ?, ?, 10, ?, ?, ?, ?, ?, 'chain', ?)").run(
       c.id, `i${c.id}`, tx(c.id), c.block, tsOf(c.block), WALLET, PAYTO, v, T0,
     );
@@ -123,6 +124,25 @@ describe("checkReturns", () => {
     const { client } = fakeClient([{ n: 91, block: 110, value: 30_000 }], LATE);
     await checkReturns(db, { client, network: MAINNET, log: quiet });
     expect(stored(db)).toMatchObject([{ call_id: 1, status: "returned" }, { call_id: 2, status: "none_observed" }]);
+  });
+
+  it("does not link a return that a paid call without a known settlement could own", async () => {
+    for (const outcome of ["indeterminate", "not_paid"]) {
+      const db = seed([{ id: 1, block: 100, outcome }, { id: 2, block: 200 }]);
+      db.prepare("DELETE FROM settlements WHERE call_id = 1").run();
+      db.prepare("UPDATE calls SET settlement_count = 0, settlement_tx_hash = NULL WHERE id = 1").run();
+      const { client } = fakeClient([{ n: 91, block: 210, value: 30_000 }], LATE);
+      await checkReturns(db, { client, network: MAINNET, log: quiet });
+      expect(stored(db)).toEqual([{ call_id: 2, status: "unresolved", tx_hash: null, value_atomic: null }]);
+    }
+  });
+
+  it("still links when the call without a settlement came after the return or has another price", async () => {
+    const db = seed([{ id: 1, block: 100 }, { id: 2, block: 200, outcome: "indeterminate" }, { id: 3, block: 90, value: 24_500, outcome: "indeterminate" }]);
+    db.prepare("DELETE FROM settlements WHERE call_id > 1").run();
+    const { client } = fakeClient([{ n: 91, block: 107, value: 30_000 }], LATE);
+    await checkReturns(db, { client, network: MAINNET, log: quiet });
+    expect(stored(db)).toMatchObject([{ call_id: 1, status: "returned" }]);
   });
 
   it("waits until the window has closed, then checks each payment once", async () => {
